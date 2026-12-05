@@ -1,0 +1,596 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { supabase } from "./supabase";
+
+function App() {
+  const [session, setSession] = useState(null);
+  const [profile, setProfile] = useState(null);
+  const [employee, setEmployee] = useState(null);
+  const [page, setPage] = useState("home");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [loginRole, setLoginRole] = useState("owner");
+
+  const [employees, setEmployees] = useState([]);
+  const [attendance, setAttendance] = useState([]);
+  const [salaryRecords, setSalaryRecords] = useState([]);
+  const [editingId, setEditingId] = useState(null);
+  const [employeeForm, setEmployeeForm] = useState({
+    employee_code: "",
+    full_name: "",
+    phone: "",
+    hourly_rate: "",
+    daily_rate: "",
+    weekly_rate: "",
+    monthly_salary: "",
+    active: true,
+  });
+
+  const isOwner = profile?.role === "owner";
+
+  useEffect(() => {
+    let mounted = true;
+
+    async function start() {
+      const { data, error: sessionError } = await supabase.auth.getSession();
+      if (!mounted) return;
+
+      if (sessionError) {
+        setError(sessionError.message);
+      }
+
+      if (data.session) {
+        setSession(data.session);
+        await loadProfile(data.session.user.id, mounted);
+      }
+      if (mounted) setLoading(false);
+    }
+
+    start();
+
+    const { data: listener } = supabase.auth.onAuthStateChange(
+      async (_event, newSession) => {
+        if (!mounted) return;
+        setSession(newSession);
+        if (newSession?.user?.id) {
+          await loadProfile(newSession.user.id, mounted);
+        } else {
+          setProfile(null);
+          setEmployee(null);
+        }
+      }
+    );
+
+    return () => {
+      mounted = false;
+      listener.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!session || !profile) return;
+    if (profile.role === "owner") {
+      loadOwnerData();
+    } else if (profile.role === "employee") {
+      loadEmployeeData();
+    }
+  }, [session, profile]);
+
+  async function loadProfile(userId, mounted = true) {
+    setError("");
+    const { data, error: profileError } = await supabase
+      .from("profiles")
+      .select("id, full_name, role")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (!mounted) return;
+
+    if (profileError) {
+      setProfile(null);
+      setError("Could not read your profile: " + profileError.message);
+      return;
+    }
+
+    if (!data) {
+      setProfile(null);
+      setError(
+        "Your login succeeded, but no profile row exists for this account. In Supabase, add a row to public.profiles with id equal to this Auth user's UID and role set to owner."
+      );
+      return;
+    }
+
+    if (!["owner", "employee"].includes(data.role)) {
+      setProfile(null);
+      setError(
+        "Your profile exists, but its role is not exactly 'owner' or 'employee'. Check public.profiles.role in Supabase."
+      );
+      return;
+    }
+
+    setProfile(data);
+    setError("");
+  }
+
+  async function signIn(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    setMessage("");
+
+    const { data, error: signInError } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+
+    if (signInError) {
+      setError(signInError.message);
+      setBusy(false);
+      return;
+    }
+
+    const { data: profileData, error: profileError } = await supabase
+      .from("profiles")
+      .select("id, full_name, role")
+      .eq("id", data.user.id)
+      .maybeSingle();
+
+    if (profileError) {
+      setError("Login worked, but profile lookup failed: " + profileError.message);
+    } else if (!profileData) {
+      setError(
+        "Login worked, but this Auth user has no matching row in public.profiles. Check that profiles.id exactly matches the Auth user UID."
+      );
+      await supabase.auth.signOut();
+    } else if (profileData.role !== loginRole) {
+      setError(
+        `This account has role '${profileData.role}', but you selected '${loginRole}'. Select the matching login type or correct the role in Supabase.`
+      );
+      await supabase.auth.signOut();
+    } else {
+      setSession(data.session);
+      setProfile(profileData);
+      setPage("home");
+      setMessage("Login successful.");
+    }
+
+    setBusy(false);
+  }
+
+  async function signOut() {
+    await supabase.auth.signOut();
+    setSession(null);
+    setProfile(null);
+    setEmployee(null);
+    setEmployees([]);
+    setAttendance([]);
+    setSalaryRecords([]);
+    setPage("home");
+    setMessage("");
+    setError("");
+  }
+
+  async function loadOwnerData() {
+    setError("");
+    const [employeeResult, attendanceResult, salaryResult] = await Promise.all([
+      supabase.from("employees").select("*").order("created_at", { ascending: false }),
+      supabase
+        .from("attendance_events")
+        .select("*, employees(full_name, employee_code)")
+        .order("created_at", { ascending: false })
+        .limit(100),
+      supabase
+        .from("salary_records")
+        .select("*, employees(full_name, employee_code)")
+        .order("created_at", { ascending: false })
+        .limit(100),
+    ]);
+
+    if (employeeResult.error) setError("Employees: " + employeeResult.error.message);
+    else setEmployees(employeeResult.data || []);
+
+    if (attendanceResult.error) {
+      setError((old) => (old ? old + " | " : "") + "Attendance: " + attendanceResult.error.message);
+    } else setAttendance(attendanceResult.data || []);
+
+    if (salaryResult.error) {
+      setError((old) => (old ? old + " | " : "") + "Salary: " + salaryResult.error.message);
+    } else setSalaryRecords(salaryResult.data || []);
+  }
+
+  async function loadEmployeeData() {
+    if (!session?.user?.id) return;
+
+    const { data, error: employeeError } = await supabase
+      .from("employees")
+      .select("*")
+      .eq("auth_user_id", session.user.id)
+      .maybeSingle();
+
+    if (employeeError) {
+      setError("Employee record lookup failed: " + employeeError.message);
+      return;
+    }
+
+    if (!data) {
+      setEmployee(null);
+      setError(
+        "Your profile role is employee, but no employees row is linked to this Auth user. Set employees.auth_user_id to this user's Auth UID."
+      );
+      return;
+    }
+
+    setEmployee(data);
+
+    const { data: events, error: eventsError } = await supabase
+      .from("attendance_events")
+      .select("*")
+      .eq("employee_id", data.id)
+      .order("created_at", { ascending: false })
+      .limit(50);
+
+    if (eventsError) setError(eventsError.message);
+    else setAttendance(events || []);
+  }
+
+  function updateEmployeeField(name, value) {
+    setEmployeeForm((current) => ({ ...current, [name]: value }));
+  }
+
+  function clearEmployeeForm() {
+    setEditingId(null);
+    setEmployeeForm({
+      employee_code: "",
+      full_name: "",
+      phone: "",
+      hourly_rate: "",
+      daily_rate: "",
+      weekly_rate: "",
+      monthly_salary: "",
+      active: true,
+    });
+  }
+
+  function editEmployee(item) {
+    setEditingId(item.id);
+    setEmployeeForm({
+      employee_code: item.employee_code || "",
+      full_name: item.full_name || "",
+      phone: item.phone || "",
+      hourly_rate: item.hourly_rate ?? "",
+      daily_rate: item.daily_rate ?? "",
+      weekly_rate: item.weekly_rate ?? "",
+      monthly_salary: item.monthly_salary ?? "",
+      active: item.active ?? true,
+    });
+    setPage("employees");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  async function saveEmployee(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    setMessage("");
+
+    if (!employeeForm.employee_code.trim() || !employeeForm.full_name.trim()) {
+      setError("Employee code and full name are required.");
+      setBusy(false);
+      return;
+    }
+
+    const payload = {
+      employee_code: employeeForm.employee_code.trim(),
+      full_name: employeeForm.full_name.trim(),
+      phone: employeeForm.phone.trim() || null,
+      hourly_rate: employeeForm.hourly_rate === "" ? null : Number(employeeForm.hourly_rate),
+      daily_rate: employeeForm.daily_rate === "" ? null : Number(employeeForm.daily_rate),
+      weekly_rate: employeeForm.weekly_rate === "" ? null : Number(employeeForm.weekly_rate),
+      monthly_salary:
+        employeeForm.monthly_salary === "" ? null : Number(employeeForm.monthly_salary),
+      active: Boolean(employeeForm.active),
+    };
+
+    const result = editingId
+      ? await supabase.from("employees").update(payload).eq("id", editingId)
+      : await supabase.from("employees").insert(payload);
+
+    if (result.error) {
+      setError(result.error.message);
+    } else {
+      setMessage(editingId ? "Employee details updated." : "Employee record added.");
+      clearEmployeeForm();
+      await loadOwnerData();
+    }
+    setBusy(false);
+  }
+
+  async function toggleEmployee(item) {
+    const { error: updateError } = await supabase
+      .from("employees")
+      .update({ active: !item.active })
+      .eq("id", item.id);
+
+    if (updateError) setError(updateError.message);
+    else {
+      setMessage(item.active ? "Employee deactivated." : "Employee activated.");
+      await loadOwnerData();
+    }
+  }
+
+  const counts = useMemo(
+    () => ({
+      active: employees.filter((item) => item.active !== false).length,
+      attendance: attendance.length,
+      salaries: salaryRecords.length,
+    }),
+    [employees, attendance, salaryRecords]
+  );
+
+  if (loading) {
+    return <div className="screen"><div className="panel"><h2>SmartStaff</h2><p>Loading...</p></div></div>;
+  }
+
+  if (!session || !profile) {
+    return (
+      <div className="screen">
+        <form className="panel login-panel" onSubmit={signIn}>
+          <div className="brand-mark">SS</div>
+          <h1>SmartStaff</h1>
+          <p className="muted">Staff attendance and salary management</p>
+
+          <label>Login as</label>
+          <select value={loginRole} onChange={(e) => setLoginRole(e.target.value)}>
+            <option value="owner">Owner</option>
+            <option value="employee">Employee</option>
+          </select>
+
+          <label>Email address</label>
+          <input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="Enter your registered email"
+            autoComplete="username"
+            required
+          />
+
+          <label>Password</label>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Enter password"
+            autoComplete="current-password"
+            required
+          />
+
+          <button className="primary" disabled={busy}>
+            {busy ? "Please wait..." : "Login"}
+          </button>
+          {error && <div className="alert error">{error}</div>}
+          {message && <div className="alert success">{message}</div>}
+          <p className="small muted">
+            Login currently uses the email and password registered in Supabase Auth.
+          </p>
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div>
+          <strong>SmartStaff</strong>
+          <span className="topbar-sub"> {isOwner ? "Owner" : "Employee"} Dashboard</span>
+        </div>
+        <button className="secondary compact" onClick={signOut}>Log out</button>
+      </header>
+
+      <main className="content">
+        {error && <div className="alert error">{error}</div>}
+        {message && <div className="alert success">{message}</div>}
+
+        {isOwner ? (
+          <>
+            <section className="welcome">
+              <p className="eyebrow">WELCOME</p>
+              <h1>{profile.full_name || "Owner"}</h1>
+              <p className="muted">Manage your employees, attendance and salary records.</p>
+            </section>
+
+            <nav className="nav-tabs">
+              <button className={page === "home" ? "active" : ""} onClick={() => setPage("home")}>Overview</button>
+              <button className={page === "employees" ? "active" : ""} onClick={() => setPage("employees")}>Employees</button>
+              <button className={page === "attendance" ? "active" : ""} onClick={() => setPage("attendance")}>Attendance</button>
+              <button className={page === "salary" ? "active" : ""} onClick={() => setPage("salary")}>Salary</button>
+            </nav>
+
+            {page === "home" && (
+              <>
+                <div className="stats-grid">
+                  <div className="stat-card"><span>Active employees</span><strong>{counts.active}</strong></div>
+                  <div className="stat-card"><span>Attendance events</span><strong>{counts.attendance}</strong></div>
+                  <div className="stat-card"><span>Salary records</span><strong>{counts.salaries}</strong></div>
+                </div>
+                <section className="panel">
+                  <h2>Quick actions</h2>
+                  <div className="action-grid">
+                    <button className="primary" onClick={() => { clearEmployeeForm(); setPage("employees"); }}>Add employee</button>
+                    <button className="secondary" onClick={() => setPage("attendance")}>View attendance</button>
+                    <button className="secondary" onClick={() => setPage("salary")}>View salary records</button>
+                  </div>
+                </section>
+              </>
+            )}
+
+            {page === "employees" && (
+              <>
+                <section className="panel">
+                  <h2>{editingId ? "Edit employee" : "Add employee"}</h2>
+                  <p className="muted small">
+                    This creates an employee database record only. It does not create an Auth login account yet.
+                  </p>
+                  <form onSubmit={saveEmployee} className="form-grid">
+                    <label>Employee ID / Code<input value={employeeForm.employee_code} onChange={(e) => updateEmployeeField("employee_code", e.target.value)} required /></label>
+                    <label>Full name<input value={employeeForm.full_name} onChange={(e) => updateEmployeeField("full_name", e.target.value)} required /></label>
+                    <label>Phone number<input value={employeeForm.phone} onChange={(e) => updateEmployeeField("phone", e.target.value)} /></label>
+                    <label>Hourly rate (₹)<input type="number" min="0" step="0.01" value={employeeForm.hourly_rate} onChange={(e) => updateEmployeeField("hourly_rate", e.target.value)} /></label>
+                    <label>Daily rate (₹)<input type="number" min="0" step="0.01" value={employeeForm.daily_rate} onChange={(e) => updateEmployeeField("daily_rate", e.target.value)} /></label>
+                    <label>Weekly rate (₹)<input type="number" min="0" step="0.01" value={employeeForm.weekly_rate} onChange={(e) => updateEmployeeField("weekly_rate", e.target.value)} /></label>
+                    <label>Monthly salary (₹)<input type="number" min="0" step="0.01" value={employeeForm.monthly_salary} onChange={(e) => updateEmployeeField("monthly_salary", e.target.value)} /></label>
+                    <label className="checkbox-label"><input type="checkbox" checked={employeeForm.active} onChange={(e) => updateEmployeeField("active", e.target.checked)} /> Active employee</label>
+                    <div className="form-actions">
+                      <button className="primary" disabled={busy}>{busy ? "Saving..." : editingId ? "Update employee" : "Save employee"}</button>
+                      {editingId && <button type="button" className="secondary" onClick={clearEmployeeForm}>Cancel edit</button>}
+                    </div>
+                  </form>
+                </section>
+
+                <section className="panel">
+                  <div className="section-heading"><h2>Employee list</h2><button className="secondary compact" onClick={loadOwnerData}>Refresh</button></div>
+                  {employees.length === 0 ? <p className="muted">No employee records found yet.</p> : (
+                    <div className="table-wrap"><table>
+                      <thead><tr><th>Code</th><th>Name</th><th>Phone</th><th>Status</th><th>Rates</th><th>Actions</th></tr></thead>
+                      <tbody>{employees.map((item) => (
+                        <tr key={item.id}>
+                          <td>{item.employee_code}</td><td>{item.full_name}</td><td>{item.phone || "—"}</td>
+                          <td>{item.active === false ? "Inactive" : "Active"}</td>
+                          <td className="rates">
+                            {item.hourly_rate != null && <span>Hourly ₹{item.hourly_rate}</span>}
+                            {item.daily_rate != null && <span>Daily ₹{item.daily_rate}</span>}
+                            {item.weekly_rate != null && <span>Weekly ₹{item.weekly_rate}</span>}
+                            {item.monthly_salary != null && <span>Monthly ₹{item.monthly_salary}</span>}
+                          </td>
+                          <td><div className="row-actions"><button className="secondary compact" onClick={() => editEmployee(item)}>Edit</button><button className="secondary compact" onClick={() => toggleEmployee(item)}>{item.active === false ? "Activate" : "Deactivate"}</button></div></td>
+                        </tr>
+                      ))}</tbody>
+                    </table></div>
+                  )}
+                </section>
+              </>
+            )}
+
+            {page === "attendance" && (
+              <section className="panel">
+                <div className="section-heading"><h2>Attendance records</h2><button className="secondary compact" onClick={loadOwnerData}>Refresh</button></div>
+                {attendance.length === 0 ? <p className="muted">No attendance events found.</p> : (
+                  <div className="table-wrap"><table>
+                    <thead><tr><th>Date & time</th><th>Employee</th><th>Event</th><th>Photo</th></tr></thead>
+                    <tbody>{attendance.map((item) => (
+                      <tr key={item.id}>
+                        <td>{item.created_at ? new Date(item.created_at).toLocaleString() : "—"}</td>
+                        <td>{item.employees?.full_name || item.employee_id}</td>
+                        <td>{item.event_type}</td>
+                        <td>{item.photo_path || "—"}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table></div>
+                )}
+              </section>
+            )}
+
+            {page === "salary" && (
+              <section className="panel">
+                <div className="section-heading"><h2>Salary records</h2><button className="secondary compact" onClick={loadOwnerData}>Refresh</button></div>
+                {salaryRecords.length === 0 ? <p className="muted">No salary records found.</p> : (
+                  <div className="table-wrap"><table>
+                    <thead><tr><th>Employee</th><th>Period</th><th>Gross</th><th>Deductions</th><th>Net</th></tr></thead>
+                    <tbody>{salaryRecords.map((item) => (
+                      <tr key={item.id}>
+                        <td>{item.employees?.full_name || item.employee_id}</td>
+                        <td>{item.period_start || "—"} to {item.period_end || "—"}</td>
+                        <td>₹{item.gross_amount ?? "—"}</td>
+                        <td>₹{item.deductions ?? "—"}</td>
+                        <td>₹{item.net_amount ?? "—"}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table></div>
+                )}
+              </section>
+            )}
+          </>
+        ) : (
+          <>
+            <section className="welcome">
+              <p className="eyebrow">EMPLOYEE DASHBOARD</p>
+              <h1>{employee?.full_name || profile.full_name || "Employee"}</h1>
+              <p className="muted">{employee?.employee_code ? `Employee ID: ${employee.employee_code}` : "Employee account"}</p>
+            </section>
+            <section className="panel">
+              <h2>Attendance</h2>
+              <p className="muted">
+                Attendance photo capture, GPS radius validation, lunch punches and biometric verification are not implemented in this version.
+              </p>
+              {attendance.length === 0 ? <p>No attendance records found.</p> : (
+                <div className="table-wrap"><table>
+                  <thead><tr><th>Date & time</th><th>Event</th></tr></thead>
+                  <tbody>{attendance.map((item) => <tr key={item.id}><td>{new Date(item.created_at).toLocaleString()}</td><td>{item.event_type}</td></tr>)}</tbody>
+                </table></div>
+              )}
+            </section>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+const styles = `
+:root{font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#182230;background:#f3f6fa;font-synthesis:none}
+*{box-sizing:border-box}
+body{margin:0;min-width:320px}
+button,input,select{font:inherit}
+.screen{min-height:100vh;display:grid;place-items:center;padding:20px;background:linear-gradient(145deg,#eaf1ff,#f7f9fc)}
+.panel{background:#fff;border:1px solid #e4eaf1;border-radius:16px;padding:20px;margin-bottom:18px;box-shadow:0 5px 20px rgba(22,40,70,.04)}
+.login-panel{width:min(100%,420px);padding:28px}
+.brand-mark{width:48px;height:48px;border-radius:14px;background:#2458d3;color:white;display:grid;place-items:center;font-weight:800}
+h1{font-size:28px;margin:8px 0}h2{font-size:19px;margin:0 0 14px}
+.muted{color:#687588}.small{font-size:13px}.eyebrow{font-size:11px;letter-spacing:1.5px;color:#5574b8;font-weight:800;margin:0}
+label{display:block;font-size:13px;font-weight:650;margin:14px 0 6px}
+input,select{width:100%;padding:12px;border:1px solid #d6deea;border-radius:9px;background:#fff;color:#182230;outline:none}
+input:focus,select:focus{border-color:#4776df;box-shadow:0 0 0 3px #4776df20}
+button{border:0;border-radius:9px;padding:11px 15px;font-weight:700;cursor:pointer}
+button:disabled{opacity:.6;cursor:not-allowed}
+.primary{background:#2458d3;color:#fff}.secondary{background:#edf1f7;color:#26364d}.compact{padding:8px 10px;font-size:12px}
+.login-panel .primary{width:100%;margin-top:18px}
+.alert{padding:12px 14px;border-radius:10px;margin:12px 0;font-size:13px;overflow-wrap:anywhere}
+.error{background:#fff0ef;color:#a52b22;border:1px solid #ffd4d0}.success{background:#edf9f0;color:#176b36;border:1px solid #ccebd5}
+.app-shell{min-height:100vh}.topbar{height:62px;background:#fff;border-bottom:1px solid #e5eaf1;padding:0 max(18px,calc((100vw - 1100px)/2));display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:2}
+.topbar-sub{color:#718096;font-size:13px}.content{max-width:1100px;margin:auto;padding:24px 18px 60px}
+.welcome{margin:8px 0 22px}.welcome h1{margin:5px 0}
+.nav-tabs{display:flex;gap:7px;overflow-x:auto;margin-bottom:18px;padding-bottom:4px}
+.nav-tabs button{white-space:nowrap;background:#e9eef6;color:#42516a}.nav-tabs button.active{background:#2458d3;color:#fff}
+.stats-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:18px}
+.stat-card{background:#fff;border:1px solid #e4eaf1;border-radius:14px;padding:18px}.stat-card span{display:block;color:#687588;font-size:13px}.stat-card strong{display:block;font-size:27px;margin-top:8px}
+.action-grid{display:flex;flex-wrap:wrap;gap:10px}
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}.form-grid label{margin-top:8px}
+.checkbox-label{display:flex;align-items:center;gap:9px}.checkbox-label input{width:auto}
+.form-actions{grid-column:1/-1;display:flex;gap:9px;margin-top:16px}
+.section-heading{display:flex;justify-content:space-between;align-items:center;gap:10px}.section-heading h2{margin:0 0 12px}
+.table-wrap{width:100%;overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px;min-width:620px}th,td{text-align:left;padding:11px 9px;border-bottom:1px solid #edf0f5;vertical-align:top}th{color:#637087;font-size:12px;background:#f8fafc}
+.rates span{display:block;white-space:nowrap}.row-actions{display:flex;gap:6px}
+@media(max-width:640px){.content{padding:18px 12px 40px}.stats-grid{grid-template-columns:1fr 1fr}.stat-card:last-child{grid-column:1/-1}.form-grid{grid-template-columns:1fr}.form-actions{grid-column:auto}.login-panel{padding:22px}.topbar{padding:0 12px}}
+`;
+function StyleInjector() {
+  useEffect(() => {
+    const style = document.createElement("style");
+    style.setAttribute("data-smartstaff-styles", "true");
+    style.textContent = styles;
+    document.head.appendChild(style);
+    return () => style.remove();
+  }, []);
+  return null;
+}
+
+function Root() {
+  return <><StyleInjector /><App /></>;
+}
+
+createRoot(document.getElementById("root")).render(<Root />);
